@@ -1,0 +1,11 @@
+-----see result in grafana-----
+
+
+#Call rate per tower
+SELECT tower_id,total_calls, window_end as time from tower_metric ORDER BY window_end ASC 
+
+#tower status overview
+SELECT DISTINCT ON (tower_id) tower_id,status,window_end as last_update FROM tower_metric ORDER BY  tower_id,window_end
+
+
+
