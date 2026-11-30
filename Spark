@@ -1,0 +1,130 @@
+from pyspark.sql import SparkSession
+from pyspark.sql.functions import from_json, col, to_timestamp, window, count, to_date,avg,when
+from pyspark.sql.types import StructType, StringType, IntegerType
+
+def consume_and_store_spark():
+    # 1. تهيئة جلسة Spark
+    spark = SparkSession.builder \
+    .appName("KafkaToPostgres") \
+    .master("local[*]") \
+    .config("spark.jars", "/home/eng-mohammed/postgresql-42.2.5.jar") \
+    .config("spark.jars.packages", 
+            "org.apache.spark:spark-sql-kafka-0-10_2.12:3.4.1,"
+            "org.apache.commons:commons-pool2:2.11.1,"
+            "org.slf4j:slf4j-api:1.7.36") \
+    .getOrCreate()
+    
+    
+    # 2. تعريف الـ Schema
+    schema = StructType() \
+         .add("call_id", StringType(), True) \
+         .add("tower_id", StringType(), True) \
+         .add("duration", IntegerType(), True) \
+         .add("event_time", StringType(), True)
+    
+    # 3. القراءة من Kafka
+    df = spark.readStream \
+        .format("kafka") \
+        .option("kafka.bootstrap.servers", "localhost:9094") \
+        .option("subscribe", "telecom_stream1") \
+        .option("startingOffsets", "earliest") \
+        .option("maxOffsetsPerTrigger", 1000) \
+        .load()
+
+
+# 4. المعالجة وتحويل الوقت
+    json_df = df.selectExpr("CAST(value AS STRING)") \
+        .select(from_json(col("value"), schema).alias("data")) \
+        .select("data.*") \
+        .withColumn("event_time", to_timestamp(col("event_time")))
+
+    # تقسيم البيانات إلى مسارين حسب الأبراج
+    fast_towers_df = json_df.filter(col("tower_id").isin("TWR-101", "TWR-102", "TWR-103"))
+    delayed_towers_df = json_df.filter(col("tower_id").isin("TWR-104", "TWR-105"))
+
+    # =====================================================================
+    # المسار الأول: الأبراج السريعة (1, 2, 3)
+    # =====================================================================
+    stream_1 = fast_towers_df \
+        .withWatermark("event_time", "1 minute") \
+        .groupBy(
+            window(col("event_time"), "30 seconds"),
+            col("tower_id")
+        ) \
+        .agg(
+            count("call_id").alias("total_calls"),
+            avg("duration").alias("avg_duration")
+        ) \
+        .withColumn(
+            "status",
+            when(col("total_calls") > 100, "Congestion")
+            .when((col("total_calls") <= 2) | (col("avg_duration") < 5), "Abeyant")
+            .otherwise("Normal")
+        ) \
+        .select(
+            col("window.start").alias("window_start"),
+            col("window.end").alias("window_end"),
+            col("tower_id"),
+            col("total_calls"),
+            col("avg_duration"),
+            col("status")
+        ) \
+        .withColumn("date", to_date(col("window_start"))) # تصحيح اسم العمود
+
+    # =====================================================================
+    # المسار الثاني: الأبراج المتأخرة (4, 5)
+    # =====================================================================
+    stream_2 = delayed_towers_df \
+        .withWatermark("event_time", "4 minutes") \
+        .groupBy(
+            window(col("event_time"), "2 minutes"),
+            col("tower_id")
+        ) \
+        .agg(
+            count("call_id").alias("total_calls"),
+            avg("duration").alias("avg_duration")
+        ) \
+        .withColumn(
+            "status",
+            when(col("total_calls") > 100, "Congestion")
+            .when((col("total_calls") <= 2) | (col("avg_duration") < 5), "Fault")
+            .otherwise("Normal")
+        ) \
+        .select(
+            col("window.start").alias("window_start"),
+            col("window.end").alias("window_end"),
+            col("tower_id"),
+            col("total_calls"),
+            col("avg_duration"),
+            col("status")
+        ) \
+        .withColumn("date", to_date(col("window_start"))) # تصحيح اسم العمود
+
+    #merge 
+    df_union=stream_1.union(stream_2)
+    
+
+
+   
+    def write_to_postgres(batch_df, batch_id):
+     batch_df.drop("date").write \
+        .format("jdbc") \
+        .option("url", "jdbc:postgresql://localhost:5432/telecom_tower") \
+        .option("dbtable", "tower_metric") \
+        .option("user", "mohammed") \
+        .option("password", "master") \
+        .option("driver", "org.postgresql.Driver") \
+        .mode("append") \
+        .save()
+
+    query_postgres = df_union.writeStream \
+    .foreachBatch(write_to_postgres) \
+    .trigger(processingTime="1 minute") \
+    .start()
+
+
+    # 7. إبقاء السكربت يعمل
+    spark.streams.awaitAnyTermination()
+
+if __name__ == "__main__":
+    consume_and_store_spark()
