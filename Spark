@@ -119,6 +119,7 @@ def consume_and_store_spark():
 
     query_postgres = df_union.writeStream \
     .foreachBatch(write_to_postgres) \
+    .option("checkpointLocation", "file:///home/eng-mohammed/big_data_project/checkpoints/postqres_tower")\
     .trigger(processingTime="1 minute") \
     .start()
 
