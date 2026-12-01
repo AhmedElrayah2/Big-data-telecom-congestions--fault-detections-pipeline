@@ -14,6 +14,7 @@ TOPIC = "telecom_stream1"
 
 def send_to_kafka(tower_id, duration, event_time):
     record = {
+        "Idempotency_id" :str(uuid.uuid4()),
         "call_id": f"CALL-{random.randint(100000, 999999)}",
         "tower_id": tower_id,
         "duration": duration,
